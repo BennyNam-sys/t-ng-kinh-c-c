@@ -1,0 +1,414 @@
+"use client";
+import { use, useEffect, useState } from "react";
+import Link from "next/link";
+import { ArrowLeft, BookOpen, Download, Play, Plus, Trash2, Upload } from "lucide-react";
+import { GLOSSARY_TYPES } from "@/lib/validators";
+
+interface ChapterRow { id: string; number: number; title_source: string; title_vi: string; status: "pending" | "translating" | "done" | "error"; }
+interface GlossaryEntry { id: string; source_name: string; target_name: string; type: string; note: string; }
+interface AddressTerm { id: string; from_char: string; to_char: string; form: string; }
+
+export default function StoryDetailPage({ params }: { params: Promise<{ storyId: string }> }) {
+  const { storyId } = use(params);
+  const [story, setStory] = useState<any>(null);
+  const [chapters, setChapters] = useState<ChapterRow[]>([]);
+  const [glossary, setGlossary] = useState<GlossaryEntry[]>([]);
+  const [addressTerms, setAddressTerms] = useState<AddressTerm[]>([]);
+  const [activeTab, setActiveTab] = useState<"chapters" | "glossary" | "address" | "export">("chapters");
+
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [batchStatus, setBatchStatus] = useState<string>("");
+  const [isBatchRunning, setIsBatchRunning] = useState(false);
+
+  const [addMode, setAddMode] = useState<"none" | "single" | "batch">("none");
+  const [chNum, setChNum] = useState(1);
+  const [chTitleSrc, setChTitleSrc] = useState("");
+  const [chSourceText, setChSourceText] = useState("");
+  const [batchText, setBatchText] = useState("");
+  const [batchStartNum, setBatchStartNum] = useState(1);
+  const [submitting, setSubmitting] = useState(false);
+  const [feedbackMsg, setFeedbackMsg] = useState("");
+
+  const [gSrc, setGSrc] = useState("");
+  const [gTgt, setGTgt] = useState("");
+  const [gType, setGType] = useState<string>("người");
+  const [gNote, setGNote] = useState("");
+
+  const [aFrom, setAFrom] = useState("");
+  const [aTo, setATo] = useState("");
+  const [aForm, setAForm] = useState("");
+
+  const [exportFormat, setExportFormat] = useState<"txt" | "docx" | "epub">("epub");
+  const [exportFrom, setExportFrom] = useState<string>("");
+  const [exportTo, setExportTo] = useState<string>("");
+
+  async function loadAll() {
+    const [sRes, cRes, gRes, aRes] = await Promise.all([
+      fetch("/api/stories/" + storyId),
+      fetch("/api/stories/" + storyId + "/chapters"),
+      fetch("/api/stories/" + storyId + "/glossary"),
+      fetch("/api/stories/" + storyId + "/address-terms"),
+    ]);
+    if (sRes.ok) setStory((await sRes.json()).story);
+    if (cRes.ok) {
+      const chList = (await cRes.json()).chapters || [];
+      setChapters(chList);
+      const nextNum = chList.length > 0 ? Math.max(...chList.map((c: any) => c.number)) + 1 : 1;
+      setChNum(nextNum);
+      setBatchStartNum(nextNum);
+    }
+    if (gRes.ok) setGlossary((await gRes.json()).entries || []);
+    if (aRes.ok) setAddressTerms((await aRes.json()).terms || []);
+  }
+
+  useEffect(() => { loadAll(); }, [storyId]);
+
+  async function handleAddSingleChapter(e: React.FormEvent) {
+    e.preventDefault();
+    setSubmitting(true);
+    setFeedbackMsg("");
+    const res = await fetch("/api/stories/" + storyId + "/chapters", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ number: Number(chNum), title_source: chTitleSrc, source_text: chSourceText }),
+    });
+    const data = await res.json();
+    setSubmitting(false);
+    if (!res.ok) { setFeedbackMsg(data.error || "Lỗi thêm chương"); return; }
+    setChTitleSrc(""); setChSourceText(""); setAddMode("none"); loadAll();
+  }
+
+  async function handleBatchUpload(e: React.FormEvent) {
+    e.preventDefault();
+    setSubmitting(true);
+    setFeedbackMsg("");
+    const res = await fetch("/api/stories/" + storyId + "/chapters", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode: "batch", raw_text: batchText, start_number: Number(batchStartNum) }),
+    });
+    const data = await res.json();
+    setSubmitting(false);
+    if (!res.ok) { setFeedbackMsg(data.error || "Lỗi tách chương hàng loạt"); return; }
+    setBatchText(""); setAddMode("none");
+    setFeedbackMsg("Đã nhập thành công " + data.insertedCount + " chương!");
+    loadAll();
+  }
+
+  function handleTxtFileSelect(e: React.ChangeEvent<HTMLInputElement>, target: "single" | "batch") {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      const content = String(ev.target?.result || "");
+      if (target === "single") setChSourceText(content);
+      else setBatchText(content);
+    };
+    reader.readAsText(file, "utf-8");
+  }
+
+  async function handleDeleteChapter(chapterId: string) {
+    await fetch("/api/stories/" + storyId + "/chapters/" + chapterId, { method: "DELETE" });
+    loadAll();
+  }
+
+  async function handleBatchTranslateSelected() {
+    if (selectedIds.length === 0 || isBatchRunning) return;
+    setIsBatchRunning(true);
+    const ordered = chapters.filter((c) => selectedIds.includes(c.id));
+    for (let i = 0; i < ordered.length; i++) {
+      const ch = ordered[i];
+      setBatchStatus("Đang dịch Chương " + ch.number + " (" + (i + 1) + "/" + ordered.length + ")...");
+      const prepRes = await fetch("/api/stories/" + storyId + "/chapters/" + ch.id + "/prepare", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ forceReset: false }),
+      });
+      if (!prepRes.ok) continue;
+      const { chunks } = await prepRes.json();
+      for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
+        const chunk = chunks[cIdx];
+        if (chunk.status === "done") continue;
+        setBatchStatus("Đang dịch Chương " + ch.number + " (" + (i + 1) + "/" + ordered.length + ") - Phần " + (cIdx + 1) + "/" + chunks.length + "...");
+        const streamRes = await fetch("/api/translate/chunk", {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ chunkId: chunk.id }),
+        });
+        if (streamRes.body) {
+          const reader = streamRes.body.getReader();
+          while (true) { const { done } = await reader.read(); if (done) break; }
+        }
+      }
+      await fetch("/api/stories/" + storyId + "/chapters/" + ch.id + "/merge", { method: "POST" });
+      await loadAll();
+    }
+    setBatchStatus("Đã hoàn tất dịch hàng loạt các chương đã chọn!");
+    setIsBatchRunning(false);
+    setSelectedIds([]);
+  }
+
+  async function handleAddGlossary(e: React.FormEvent) {
+    e.preventDefault();
+    const res = await fetch("/api/stories/" + storyId + "/glossary", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ source_name: gSrc, target_name: gTgt, type: gType, note: gNote }),
+    });
+    if (res.ok) { setGSrc(""); setGTgt(""); setGNote(""); loadAll(); }
+  }
+
+  async function handleDeleteGlossary(id: string) {
+    await fetch("/api/stories/" + storyId + "/glossary?id=" + id, { method: "DELETE" });
+    loadAll();
+  }
+
+  function handleExportJson(data: any, filename: string) {
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = filename; a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  function handleImportJson(e: React.ChangeEvent<HTMLInputElement>, endpoint: "glossary" | "address-terms", keyName: "entries" | "terms") {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = async (ev) => {
+      try {
+        const parsed = JSON.parse(String(ev.target?.result || "[]"));
+        const payload = Array.isArray(parsed) ? { [keyName]: parsed } : parsed;
+        const res = await fetch("/api/stories/" + storyId + "/" + endpoint, {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+        });
+        if (res.ok) loadAll();
+      } catch { setFeedbackMsg("File JSON không đúng định dạng."); }
+    };
+    reader.readAsText(file, "utf-8");
+  }
+
+  async function handleAddAddress(e: React.FormEvent) {
+    e.preventDefault();
+    const res = await fetch("/api/stories/" + storyId + "/address-terms", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ from_char: aFrom, to_char: aTo, form: aForm }),
+    });
+    if (res.ok) { setAFrom(""); setATo(""); setAForm(""); loadAll(); }
+  }
+
+  async function handleDeleteAddress(id: string) {
+    await fetch("/api/stories/" + storyId + "/address-terms?id=" + id, { method: "DELETE" });
+    loadAll();
+  }
+
+  if (!story) return <div className="py-12 text-center text-sm text-stone-400">Đang tải thông tin truyện...</div>;
+
+  const statusLabels: Record<string, { text: string; cls: string }> = {
+    pending: { text: "Chưa dịch", cls: "bg-stone-100 text-stone-600" },
+    translating: { text: "Đang dịch", cls: "bg-amber-100 text-amber-800" },
+    done: { text: "Đã xong", cls: "bg-emerald-100 text-emerald-800" },
+    error: { text: "Có lỗi", cls: "bg-red-100 text-red-700" },
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <Link href="/" className="inline-flex items-center gap-1 text-xs text-stone-500 hover:text-stone-900 mb-1">
+            <ArrowLeft className="w-3.5 h-3.5" />Quay lại tủ truyện
+          </Link>
+          <div className="flex items-center gap-2">
+            <h1 className="text-xl font-bold text-stone-900">{story.title}</h1>
+            <span className="text-xs px-2 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200">{story.genre}</span>
+          </div>
+        </div>
+        {chapters.length > 0 && (
+          <Link href={"/read/" + storyId + "/" + (story.last_read_chapter_number || chapters[0].number)} className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-amber-700 hover:bg-amber-800 text-white text-xs font-medium self-start">
+            <BookOpen className="w-4 h-4" />Đọc truyện ngay
+          </Link>
+        )}
+      </div>
+
+      {feedbackMsg && <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900">{feedbackMsg}</div>}
+
+      <div className="flex border-b border-stone-200 gap-6 text-sm">
+        {[
+          { id: "chapters", label: "Danh sách chương (" + chapters.length + ")" },
+          { id: "glossary", label: "Bảng tên (" + glossary.length + ")" },
+          { id: "address", label: "Xưng hô (" + addressTerms.length + ")" },
+          { id: "export", label: "Xuất file" },
+        ].map((tab) => (
+          <button key={tab.id} onClick={() => setActiveTab(tab.id as any)} className={"pb-2.5 font-medium border-b-2 transition " + (activeTab === tab.id ? "border-stone-900 text-stone-900" : "border-transparent text-stone-500 hover:text-stone-800")}>
+            {tab.label}
+          </button>
+        ))}
+      </div>
+
+      {activeTab === "chapters" && (
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <button onClick={() => setAddMode(addMode === "single" ? "none" : "single")} className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-stone-900 text-white text-xs font-medium"><Plus className="w-3.5 h-3.5" />Thêm 1 chương</button>
+              <button onClick={() => setAddMode(addMode === "batch" ? "none" : "batch")} className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white border border-stone-300 text-stone-800 text-xs font-medium hover:bg-stone-50"><Upload className="w-3.5 h-3.5" />Thêm hàng loạt (.txt)</button>
+            </div>
+            {selectedIds.length > 0 && (
+              <button onClick={handleBatchTranslateSelected} disabled={isBatchRunning} className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-amber-700 hover:bg-amber-800 disabled:opacity-50 text-white text-xs font-medium"><Play className="w-3.5 h-3.5" />Dịch các chương đã chọn ({selectedIds.length})</button>
+            )}
+          </div>
+
+          {batchStatus && <div className="p-3 rounded-lg bg-stone-900 text-white text-xs font-medium">{batchStatus}</div>}
+
+          {addMode === "single" && (
+            <form onSubmit={handleAddSingleChapter} className="bg-white p-4 rounded-xl border border-stone-200 space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-xs font-medium mb-1">Số chương</label>
+                  <input type="number" required min={1} value={chNum} onChange={(e) => setChNum(Number(e.target.value))} className="w-full px-3 py-1.5 rounded-lg border border-stone-300 text-sm" />
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-medium mb-1">Tiêu đề convert</label>
+                  <input type="text" value={chTitleSrc} onChange={(e) => setChTitleSrc(e.target.value)} placeholder="VD: Chương 1: Khởi đầu" className="w-full px-3 py-1.5 rounded-lg border border-stone-300 text-sm" />
+                </div>
+              </div>
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-xs font-medium">Nội dung convert gốc</label>
+                  <label className="text-xs text-amber-700 hover:underline cursor-pointer">Nạp từ file .txt<input type="file" accept=".txt" className="hidden" onChange={(e) => handleTxtFileSelect(e, "single")} /></label>
+                </div>
+                <textarea rows={8} required value={chSourceText} onChange={(e) => setChSourceText(e.target.value)} placeholder="Dán nội dung chương convert vào đây..." className="w-full px-3 py-2 rounded-lg border border-stone-300 text-sm font-mono" />
+              </div>
+              <div className="flex justify-end gap-2">
+                <button type="button" onClick={() => setAddMode("none")} className="px-3 py-1.5 text-xs text-stone-600">Đóng</button>
+                <button type="submit" disabled={submitting} className="px-4 py-1.5 rounded-lg bg-stone-900 text-white text-xs font-medium">{submitting ? "Đang lưu..." : "Lưu chương"}</button>
+              </div>
+            </form>
+          )}
+
+          {addMode === "batch" && (
+            <form onSubmit={handleBatchUpload} className="bg-white p-4 rounded-xl border border-stone-200 space-y-3">
+              <div className="flex items-center justify-between">
+                <p className="text-xs text-stone-600">Hệ thống tự tách chương theo dòng tiêu đề dạng <b>Chương N</b> hoặc <b>第N章</b>.</p>
+                <label className="px-3 py-1.5 rounded-lg bg-amber-50 text-amber-800 border border-amber-200 text-xs font-medium cursor-pointer">Chọn file .txt<input type="file" accept=".txt" className="hidden" onChange={(e) => handleTxtFileSelect(e, "batch")} /></label>
+              </div>
+              <div>
+                <label className="block text-xs font-medium mb-1">Số chương bắt đầu</label>
+                <input type="number" min={1} value={batchStartNum} onChange={(e) => setBatchStartNum(Number(e.target.value))} className="w-32 px-3 py-1.5 rounded-lg border border-stone-300 text-sm" />
+              </div>
+              <textarea rows={8} required value={batchText} onChange={(e) => setBatchText(e.target.value)} placeholder="Dán toàn bộ văn bản nhiều chương hoặc chọn file .txt ở trên..." className="w-full px-3 py-2 rounded-lg border border-stone-300 text-xs font-mono" />
+              <div className="flex justify-end gap-2">
+                <button type="button" onClick={() => setAddMode("none")} className="px-3 py-1.5 text-xs text-stone-600">Đóng</button>
+                <button type="submit" disabled={submitting} className="px-4 py-1.5 rounded-lg bg-stone-900 text-white text-xs font-medium">{submitting ? "Đang tách & lưu..." : "Tách chương và lưu"}</button>
+              </div>
+            </form>
+          )}
+
+          <div className="bg-white rounded-xl border border-stone-200 overflow-hidden">
+            {chapters.length === 0 ? <div className="p-8 text-center text-xs text-stone-400">Chưa có chương nào.</div> : (
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-stone-200 bg-stone-50 text-[11px] uppercase text-stone-500">
+                    <th className="p-3 w-8"><input type="checkbox" checked={selectedIds.length === chapters.length && chapters.length > 0} onChange={(e) => setSelectedIds(e.target.checked ? chapters.map((c) => c.id) : [])} /></th>
+                    <th className="p-3 w-20">Chương</th>
+                    <th className="p-3">Tiêu đề</th>
+                    <th className="p-3 w-28">Trạng thái</th>
+                    <th className="p-3 text-right">Thao tác</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-stone-100 text-xs">
+                  {chapters.map((ch) => {
+                    const st = statusLabels[ch.status] || statusLabels.pending;
+                    return (
+                      <tr key={ch.id} className="hover:bg-stone-50">
+                        <td className="p-3"><input type="checkbox" checked={selectedIds.includes(ch.id)} onChange={(e) => { if (e.target.checked) setSelectedIds([...selectedIds, ch.id]); else setSelectedIds(selectedIds.filter((id) => id !== ch.id)); }} /></td>
+                        <td className="p-3 font-semibold text-stone-800">#{ch.number}</td>
+                        <td className="p-3">
+                          <div className="font-medium text-stone-900">{ch.title_vi || ch.title_source || ("Chương " + ch.number)}</div>
+                          {ch.title_vi && ch.title_source && <div className="text-[11px] text-stone-400">{ch.title_source}</div>}
+                        </td>
+                        <td className="p-3"><span className={"px-2 py-0.5 rounded-full text-[11px] font-medium " + st.cls}>{st.text}</span></td>
+                        <td className="p-3 text-right space-x-2">
+                          <Link href={"/read/" + storyId + "/" + ch.number} className="inline-block px-2.5 py-1 rounded bg-stone-100 hover:bg-stone-200 text-stone-800 font-medium">Đọc</Link>
+                          <Link href={"/stories/" + storyId + "/chapters/" + ch.id + "/edit"} className="inline-block px-2.5 py-1 rounded bg-stone-900 hover:bg-stone-800 text-white font-medium">Dịch / Sửa</Link>
+                          <button onClick={() => handleDeleteChapter(ch.id)} className="p-1 text-stone-400 hover:text-red-600 align-middle"><Trash2 className="w-3.5 h-3.5 inline" /></button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            )}
+          </div>
+        </div>
+      )}
+
+      {activeTab === "glossary" && (
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 bg-white p-4 rounded-xl border border-stone-200">
+            <form onSubmit={handleAddGlossary} className="flex flex-wrap items-center gap-2 flex-1">
+              <input type="text" required value={gSrc} onChange={(e) => setGSrc(e.target.value)} placeholder="Tên convert" className="px-3 py-1.5 rounded-lg border border-stone-300 text-xs" />
+              <input type="text" required value={gTgt} onChange={(e) => setGTgt(e.target.value)} placeholder="Tên dịch chuẩn" className="px-3 py-1.5 rounded-lg border border-stone-300 text-xs" />
+              <select value={gType} onChange={(e) => setGType(e.target.value)} className="px-2.5 py-1.5 rounded-lg border border-stone-300 text-xs bg-white">
+                {GLOSSARY_TYPES.map((t) => (<option key={t} value={t}>{t}</option>))}
+              </select>
+              <input type="text" value={gNote} onChange={(e) => setGNote(e.target.value)} placeholder="Ghi chú" className="px-3 py-1.5 rounded-lg border border-stone-300 text-xs" />
+              <button type="submit" className="px-3.5 py-1.5 rounded-lg bg-stone-900 text-white text-xs font-medium">+ Thêm</button>
+            </form>
+            <div className="flex items-center gap-2">
+              <label className="px-3 py-1.5 rounded-lg border border-stone-300 text-xs font-medium cursor-pointer hover:bg-stone-50">Nhập JSON<input type="file" accept=".json" className="hidden" onChange={(e) => handleImportJson(e, "glossary", "entries")} /></label>
+              <button onClick={() => handleExportJson(glossary, "glossary_" + storyId + ".json")} className="px-3 py-1.5 rounded-lg border border-stone-300 text-xs font-medium hover:bg-stone-50">Xuất JSON</button>
+            </div>
+          </div>
+          <div className="bg-white rounded-xl border border-stone-200 overflow-hidden">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead><tr className="border-b border-stone-200 bg-stone-50 text-stone-500 uppercase text-[11px]"><th className="p-3">Tên gốc</th><th className="p-3">Tên dịch</th><th className="p-3">Loại</th><th className="p-3">Ghi chú</th><th className="p-3 text-right">Xóa</th></tr></thead>
+              <tbody className="divide-y divide-stone-100">
+                {glossary.map((g) => (
+                  <tr key={g.id}><td className="p-3 font-medium">{g.source_name}</td><td className="p-3 text-amber-800 font-semibold">{g.target_name}</td><td className="p-3">{g.type}</td><td className="p-3 text-stone-500">{g.note}</td><td className="p-3 text-right"><button onClick={() => handleDeleteGlossary(g.id)} className="text-stone-400 hover:text-red-600"><Trash2 className="w-3.5 h-3.5 inline" /></button></td></tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {activeTab === "address" && (
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 bg-white p-4 rounded-xl border border-stone-200">
+            <form onSubmit={handleAddAddress} className="flex flex-wrap items-center gap-2 flex-1">
+              <input type="text" required value={aFrom} onChange={(e) => setAFrom(e.target.value)} placeholder="Người gọi" className="px-3 py-1.5 rounded-lg border border-stone-300 text-xs" />
+              <input type="text" required value={aTo} onChange={(e) => setATo(e.target.value)} placeholder="Người được gọi" className="px-3 py-1.5 rounded-lg border border-stone-300 text-xs" />
+              <input type="text" required value={aForm} onChange={(e) => setAForm(e.target.value)} placeholder="Cách xưng hô" className="px-3 py-1.5 rounded-lg border border-stone-300 text-xs w-64" />
+              <button type="submit" className="px-3.5 py-1.5 rounded-lg bg-stone-900 text-white text-xs font-medium">+ Thêm</button>
+            </form>
+            <div className="flex items-center gap-2">
+              <label className="px-3 py-1.5 rounded-lg border border-stone-300 text-xs font-medium cursor-pointer hover:bg-stone-50">Nhập JSON<input type="file" accept=".json" className="hidden" onChange={(e) => handleImportJson(e, "address-terms", "terms")} /></label>
+              <button onClick={() => handleExportJson(addressTerms, "xungho_" + storyId + ".json")} className="px-3 py-1.5 rounded-lg border border-stone-300 text-xs font-medium hover:bg-stone-50">Xuất JSON</button>
+            </div>
+          </div>
+          <div className="bg-white rounded-xl border border-stone-200 overflow-hidden">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead><tr className="border-b border-stone-200 bg-stone-50 text-stone-500 uppercase text-[11px]"><th className="p-3">Người gọi</th><th className="p-3">Người được gọi</th><th className="p-3">Quy tắc xưng hô</th><th className="p-3 text-right">Xóa</th></tr></thead>
+              <tbody className="divide-y divide-stone-100">
+                {addressTerms.map((t) => (
+                  <tr key={t.id}><td className="p-3 font-medium">{t.from_char}</td><td className="p-3 font-medium">{t.to_char}</td><td className="p-3 text-amber-800">{t.form}</td><td className="p-3 text-right"><button onClick={() => handleDeleteAddress(t.id)} className="text-stone-400 hover:text-red-600"><Trash2 className="w-3.5 h-3.5 inline" /></button></td></tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {activeTab === "export" && (
+        <div className="bg-white p-6 rounded-xl border border-stone-200 max-w-lg space-y-4">
+          <h2 className="font-bold text-sm text-stone-900">Xuất file truyện đã dịch</h2>
+          <div className="grid grid-cols-2 gap-3">
+            <div><label className="block text-xs font-medium mb-1">Từ chương số</label><input type="number" min={1} value={exportFrom} onChange={(e) => setExportFrom(e.target.value)} placeholder="Tất cả" className="w-full px-3 py-1.5 rounded-lg border border-stone-300 text-sm" /></div>
+            <div><label className="block text-xs font-medium mb-1">Đến chương số</label><input type="number" min={1} value={exportTo} onChange={(e) => setExportTo(e.target.value)} placeholder="Tất cả" className="w-full px-3 py-1.5 rounded-lg border border-stone-300 text-sm" /></div>
+          </div>
+          <div className="grid grid-cols-3 gap-2">
+            {(["epub", "docx", "txt"] as const).map((fmt) => (
+              <button key={fmt} type="button" onClick={() => setExportFormat(fmt)} className={"py-2 rounded-lg border text-xs font-semibold uppercase transition " + (exportFormat === fmt ? "border-stone-900 bg-stone-900 text-white" : "border-stone-300 text-stone-700 hover:bg-stone-50")}>.{fmt}</button>
+            ))}
+          </div>
+          <a href={"/api/stories/" + storyId + "/export?format=" + exportFormat + (exportFrom ? "&from=" + exportFrom : "") + (exportTo ? "&to=" + exportTo : "")} className="inline-flex items-center justify-center gap-2 w-full py-2.5 px-4 rounded-lg bg-amber-700 hover:bg-amber-800 text-white text-xs font-medium transition">
+            <Download className="w-4 h-4" />Tải xuống file .{exportFormat.toUpperCase()}
+          </a>
+        </div>
+      )}
+    </div>
+  );
+}
