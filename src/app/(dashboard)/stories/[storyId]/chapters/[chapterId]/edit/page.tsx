@@ -182,7 +182,7 @@ export default function ChapterTranslateEditPage({ params }: { params: Promise<{
               <label className="text-xs font-medium text-stone-700">Bản dịch hoàn chỉnh (sửa tay trực tiếp)</label>
               <button onClick={handleManualSave} className="flex items-center gap-1 px-3 py-1 rounded-md bg-stone-900 text-white text-xs font-medium hover:bg-stone-800"><Save className="w-3.5 h-3.5" />Lưu chỉnh sửa</button>
             </div>
-            <textarea rows={20} value={translatedText} onChange={(e) => setTranslatedText(e.target.value)} className="w-full p-3.5 rounded-lg border border-stone-300 text-sm leading-relaxed font-serif" />
+            <textarea rows={20} value={translatedText} onChange={(e) => setTranslatedText(e.target.value)} className="w-full p-3.5 rounded-lg border border-stone-300 text-sm leading-relaxed font-sans" />
           </div>
         </div>
 

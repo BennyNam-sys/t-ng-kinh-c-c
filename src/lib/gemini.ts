@@ -46,34 +46,89 @@ function isRetryableError(err: unknown): boolean {
     msg.toLowerCase().includes("rate limit") || msg.toLowerCase().includes("overloaded") || msg.toLowerCase().includes("fetch failed");
 }
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-export async function* streamTranslateChunk(params: BuildPromptParams, maxRetries = 3): AsyncGenerator<string, void, unknown> {
+
+export async function* streamTranslateChunk(
+  params: BuildPromptParams,
+  maxRetries = 3
+): AsyncGenerator<string, void, unknown> {
   const ai = getGeminiClient();
   const model = getGeminiModelName();
   const userContent = buildUserPrompt(params);
+
   let attempt = 0;
+
   while (attempt < maxRetries) {
     attempt++;
+
     try {
       const responseStream = await ai.models.generateContentStream({
         model,
         contents: userContent,
-        config: { systemInstruction: params.systemPrompt, safetySettings: PERMISSIVE_SAFETY_SETTINGS, temperature: 0.7 },
+        config: {
+          systemInstruction: params.systemPrompt,
+          safetySettings: PERMISSIVE_SAFETY_SETTINGS,
+          temperature: 0.7,
+        },
       });
-      let yieldedAny = false;
+
+      // Giữ nội dung tạm thời, chỉ xuất ra khi lần gọi thành công
+      let attemptOutput = "";
+
       for await (const chunk of responseStream) {
         const finishReason = chunk.candidates?.[0]?.finishReason;
-        if (finishReason === "SAFETY" || finishReason === "PROHIBITED_CONTENT") {
-          throw new Error("Nội dung bị bộ lọc an toàn của Gemini chặn (" + finishReason + ").");
+
+        if (
+          finishReason === "SAFETY" ||
+          finishReason === "PROHIBITED_CONTENT"
+        ) {
+          throw new Error(
+            "Nội dung bị bộ lọc an toàn của Gemini chặn (" +
+              finishReason +
+              ")."
+          );
         }
-        if (chunk.text) { yieldedAny = true; yield chunk.text; }
+
+        if (chunk.text) {
+          attemptOutput += chunk.text;
+        }
       }
-      if (!yieldedAny) throw new Error("Gemini trả về phản hồi rỗng.");
+
+      if (!attemptOutput.trim()) {
+        throw new Error("Gemini trả về phản hồi rỗng.");
+      }
+
+      yield attemptOutput;
       return;
     } catch (error) {
-      const msg = error instanceof Error ? error.message : "Lỗi không xác định từ Gemini API";
-      if (msg.includes("bộ lọc an toàn") || msg.includes("SAFETY")) throw error;
-      if (attempt < maxRetries && isRetryableError(error)) { await sleep(1500 * Math.pow(2, attempt - 1)); continue; }
-      throw new Error("Lỗi dịch từ Gemini (lần thử " + attempt + "/" + maxRetries + "): " + msg);
+      const msg =
+        error instanceof Error
+          ? error.message
+          : "Lỗi không xác định từ Gemini API";
+
+      if (
+        msg.includes("bộ lọc an toàn") ||
+        msg.includes("SAFETY") ||
+        msg.includes("PROHIBITED_CONTENT")
+      ) {
+        throw error;
+      }
+
+      if (attempt < maxRetries && isRetryableError(error)) {
+        const waitTime = 2000 * Math.pow(2, attempt - 1);
+
+        await sleep(waitTime);
+        continue;
+      }
+
+      throw new Error(
+        "Lỗi dịch từ Gemini (lần thử " +
+          attempt +
+          "/" +
+          maxRetries +
+          "): " +
+          msg
+      );
     }
   }
 }
+

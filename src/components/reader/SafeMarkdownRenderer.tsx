@@ -2,7 +2,7 @@
 import React from "react";
 export function SafeMarkdownRenderer({ content }: { content: string }) {
   if (!content || !content.trim()) return <p className="italic opacity-60 text-center py-12">Chương này chưa có bản dịch tiếng Việt.</p>;
-  const paragraphs = content.replace(/\r\n/g, "\n").split(/\n+/).map((p) => p.trim()).filter(Boolean);
+  const paragraphs = content.normalize("NFC").replace(/\r\n/g, "\n").split(/\n+/).map((p) => p.trim()).filter(Boolean);
   function renderInline(text: string) {
     return text.split(/(\*\*[^*]+\*\*|\*[^*]+\*)/g).map((part, idx) => {
       if (part.startsWith("**") && part.endsWith("**") && part.length > 4) return <strong key={idx}>{part.slice(2, -2)}</strong>;

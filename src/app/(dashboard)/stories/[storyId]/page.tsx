@@ -14,12 +14,14 @@ export default function StoryDetailPage({ params }: { params: Promise<{ storyId:
   const [chapters, setChapters] = useState<ChapterRow[]>([]);
   const [glossary, setGlossary] = useState<GlossaryEntry[]>([]);
   const [addressTerms, setAddressTerms] = useState<AddressTerm[]>([]);
+  const [glossaryLoaded, setGlossaryLoaded] = useState(false);
+const [addressTermsLoaded, setAddressTermsLoaded] = useState(false);
   const [activeTab, setActiveTab] = useState<"chapters" | "glossary" | "address" | "export">("chapters");
 
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [batchStatus, setBatchStatus] = useState<string>("");
   const [isBatchRunning, setIsBatchRunning] = useState(false);
-
+const [translatingChapterId, setTranslatingChapterId] = useState<string | null>(null);
   const [addMode, setAddMode] = useState<"none" | "single" | "batch">("none");
   const [chNum, setChNum] = useState(1);
   const [chTitleSrc, setChTitleSrc] = useState("");
@@ -61,8 +63,49 @@ export default function StoryDetailPage({ params }: { params: Promise<{ storyId:
     if (aRes.ok) setAddressTerms((await aRes.json()).terms || []);
   }
 
-  useEffect(() => { loadAll(); }, [storyId]);
+  useEffect(() => {
+  async function loadInitialData() {
+    const [sRes, cRes] = await Promise.all([
+      fetch("/api/stories/" + storyId),
+      fetch("/api/stories/" + storyId + "/chapters"),
+    ]);
 
+    if (sRes.ok) setStory((await sRes.json()).story);
+
+    if (cRes.ok) {
+      const chList = (await cRes.json()).chapters || [];
+      setChapters(chList);
+
+      const nextNum = chList.length > 0
+        ? Math.max(...chList.map((c: ChapterRow) => c.number)) + 1
+        : 1;
+
+      setChNum(nextNum);
+      setBatchStartNum(nextNum);
+    }
+  }
+
+  loadInitialData();
+}, [storyId]);
+async function handleTabChange(tabId: "chapters" | "glossary" | "address" | "export") {
+  setActiveTab(tabId);
+
+  if (tabId === "glossary" && !glossaryLoaded) {
+    const res = await fetch("/api/stories/" + storyId + "/glossary");
+    if (res.ok) {
+      setGlossary((await res.json()).entries || []);
+      setGlossaryLoaded(true);
+    }
+  }
+
+  if (tabId === "address" && !addressTermsLoaded) {
+    const res = await fetch("/api/stories/" + storyId + "/address-terms");
+    if (res.ok) {
+      setAddressTerms((await res.json()).terms || []);
+      setAddressTermsLoaded(true);
+    }
+  }
+}
   async function handleAddSingleChapter(e: React.FormEvent) {
     e.preventDefault();
     setSubmitting(true);
@@ -110,37 +153,142 @@ export default function StoryDetailPage({ params }: { params: Promise<{ storyId:
     loadAll();
   }
 
+async function translateOneChapter(ch: ChapterRow): Promise<boolean> {
+  setTranslatingChapterId(ch.id);
+  setChapters((prev) =>
+    prev.map((item) =>
+      item.id === ch.id ? { ...item, status: "translating" } : item
+    )
+  );
+
+  try {
+    const prepRes = await fetch(
+      "/api/stories/" + storyId + "/chapters/" + ch.id + "/prepare",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ forceReset: false }),
+      }
+    );
+
+    if (!prepRes.ok) {
+      throw new Error("Không thể chuẩn bị chương để dịch.");
+    }
+
+    const { chunks, translationContext } = await prepRes.json();
+
+    for (let i = 0; i < chunks.length; i++) {
+      const chunk = chunks[i];
+
+      if (chunk.status === "done") continue;
+
+      setBatchStatus(
+        "Đang dịch Chương " + ch.number +
+        " - Phần " + (i + 1) + "/" + chunks.length
+      );
+
+      const streamRes = await fetch("/api/translate/chunk", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          chunkId: chunk.id,
+          translationContext,
+        }),
+      });
+
+      if (!streamRes.ok) {
+        throw new Error("Lỗi khi gửi yêu cầu dịch.");
+      }
+
+      const result = await streamRes.text();
+
+      if (result.includes("[__CHUNK_ERROR__]")) {
+        throw new Error(
+          result.split("[__CHUNK_ERROR__]")[1] || "Lỗi dịch nội dung."
+        );
+      }
+    }
+
+    const mergeRes = await fetch(
+      "/api/stories/" + storyId + "/chapters/" + ch.id + "/merge",
+      { method: "POST" }
+    );
+
+    if (!mergeRes.ok) {
+      throw new Error("Không thể ghép nội dung đã dịch.");
+    }
+
+    const mergeData = await mergeRes.json();
+
+    setChapters((prev) =>
+      prev.map((item) =>
+        item.id === ch.id
+          ? { ...item, status: mergeData.chapter.status }
+          : item
+      )
+    );
+
+    return mergeData.chapter.status === "done";
+  } catch (error) {
+    await fetch(
+      "/api/stories/" + storyId + "/chapters/" + ch.id + "/merge",
+      { method: "POST" }
+    );
+
+    setChapters((prev) =>
+      prev.map((item) =>
+        item.id === ch.id ? { ...item, status: "error" } : item
+      )
+    );
+
+    setFeedbackMsg(
+      "Lỗi dịch Chương " + ch.number + ": " +
+      (error instanceof Error ? error.message : "Lỗi không xác định")
+    );
+
+    return false;
+  } finally {
+    setTranslatingChapterId(null);
+    setBatchStatus("");
+  }
+}
+
+
   async function handleBatchTranslateSelected() {
-    if (selectedIds.length === 0 || isBatchRunning) return;
-    setIsBatchRunning(true);
-    const ordered = chapters.filter((c) => selectedIds.includes(c.id));
+  if (selectedIds.length === 0 || isBatchRunning) return;
+
+  setIsBatchRunning(true);
+
+  const ordered = chapters.filter((c) => selectedIds.includes(c.id));
+  let successCount = 0;
+  let errorCount = 0;
+
+  try {
     for (let i = 0; i < ordered.length; i++) {
       const ch = ordered[i];
-      setBatchStatus("Đang dịch Chương " + ch.number + " (" + (i + 1) + "/" + ordered.length + ")...");
-      const prepRes = await fetch("/api/stories/" + storyId + "/chapters/" + ch.id + "/prepare", {
-        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ forceReset: false }),
-      });
-      if (!prepRes.ok) continue;
-      const { chunks } = await prepRes.json();
-      for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
-        const chunk = chunks[cIdx];
-        if (chunk.status === "done") continue;
-        setBatchStatus("Đang dịch Chương " + ch.number + " (" + (i + 1) + "/" + ordered.length + ") - Phần " + (cIdx + 1) + "/" + chunks.length + "...");
-        const streamRes = await fetch("/api/translate/chunk", {
-          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ chunkId: chunk.id }),
-        });
-        if (streamRes.body) {
-          const reader = streamRes.body.getReader();
-          while (true) { const { done } = await reader.read(); if (done) break; }
-        }
-      }
-      await fetch("/api/stories/" + storyId + "/chapters/" + ch.id + "/merge", { method: "POST" });
-      await loadAll();
+
+      setBatchStatus(
+        "Đang dịch Chương " + ch.number +
+        " (" + (i + 1) + "/" + ordered.length + ")..."
+      );
+
+      const success = await translateOneChapter(ch);
+
+      if (success) successCount++;
+      else errorCount++;
     }
-    setBatchStatus("Đã hoàn tất dịch hàng loạt các chương đã chọn!");
-    setIsBatchRunning(false);
+
+    setBatchStatus(
+      "Hoàn tất! Thành công: " + successCount +
+      " chương, lỗi: " + errorCount + " chương."
+    );
+
     setSelectedIds([]);
+  } finally {
+    setIsBatchRunning(false);
+    setTranslatingChapterId(null);
   }
+}
 
   async function handleAddGlossary(e: React.FormEvent) {
     e.preventDefault();
@@ -232,7 +380,7 @@ export default function StoryDetailPage({ params }: { params: Promise<{ storyId:
           { id: "address", label: "Xưng hô (" + addressTerms.length + ")" },
           { id: "export", label: "Xuất file" },
         ].map((tab) => (
-          <button key={tab.id} onClick={() => setActiveTab(tab.id as any)} className={"pb-2.5 font-medium border-b-2 transition " + (activeTab === tab.id ? "border-stone-900 text-stone-900" : "border-transparent text-stone-500 hover:text-stone-800")}>
+          <button key={tab.id} onClick={() => handleTabChange(tab.id as "chapters" | "glossary" | "address" | "export")} className={"pb-2.5 font-medium border-b-2 transition " + (activeTab === tab.id ? "border-stone-900 text-stone-900" : "border-transparent text-stone-500 hover:text-stone-800")}>
             {tab.label}
           </button>
         ))}
@@ -322,6 +470,17 @@ export default function StoryDetailPage({ params }: { params: Promise<{ storyId:
                         <td className="p-3"><span className={"px-2 py-0.5 rounded-full text-[11px] font-medium " + st.cls}>{st.text}</span></td>
                         <td className="p-3 text-right space-x-2">
                           <Link href={"/read/" + storyId + "/" + ch.number} className="inline-block px-2.5 py-1 rounded bg-stone-100 hover:bg-stone-200 text-stone-800 font-medium">Đọc</Link>
+                         <button
+  onClick={() => translateOneChapter(ch)}
+  disabled={isBatchRunning || translatingChapterId !== null || ch.status === "done"}
+  className="inline-block px-2.5 py-1 rounded bg-amber-700 hover:bg-amber-800 disabled:opacity-50 text-white font-medium"
+>
+  {translatingChapterId === ch.id
+    ? "Đang dịch..."
+    : ch.status === "done"
+      ? "Đã dịch"
+      : "Dịch ngay"}
+</button>
                           <Link href={"/stories/" + storyId + "/chapters/" + ch.id + "/edit"} className="inline-block px-2.5 py-1 rounded bg-stone-900 hover:bg-stone-800 text-white font-medium">Dịch / Sửa</Link>
                           <button onClick={() => handleDeleteChapter(ch.id)} className="p-1 text-stone-400 hover:text-red-600 align-middle"><Trash2 className="w-3.5 h-3.5 inline" /></button>
                         </td>
