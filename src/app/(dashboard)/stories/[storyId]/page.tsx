@@ -289,7 +289,6 @@ async function handleImportUrlChapters() {
   setFeedbackMsg("");
 
   let jobId: string | null = existingJob?.id || null;
-
   let fetched = existingJob?.fetched_count || 0;
   let imported = existingJob?.imported_count || 0;
   let skipped = existingJob?.skipped_count || 0;
@@ -298,7 +297,8 @@ async function handleImportUrlChapters() {
 
   let batch = urlPreview;
   let nextUrl = existingJob?.next_url || urlNextUrl;
-  let followingUrl: string | null = urlPreview.length > 0 ? urlNextUrl : null;
+  let followingUrl: string | null =
+    urlPreview.length > 0 ? urlNextUrl : null;
   let done = false;
 
   async function saveJobProgress(
@@ -334,7 +334,6 @@ async function handleImportUrlChapters() {
   }
 
   try {
-    // Nếu chưa có tác vụ cũ thì tạo tác vụ mới
     if (!jobId) {
       const startUrl = urlInput.trim();
 
@@ -363,14 +362,26 @@ async function handleImportUrlChapters() {
 
       jobId = createData.job.id;
       setUrlImportJob(createData.job);
+
       nextUrl = startUrl;
       followingUrl = urlNextUrl;
     }
 
     await saveJobProgress("running");
 
-    // Nếu khôi phục tác vụ mà chưa có chương xem trước,
-    // lấy lại đợt chương chưa được lưu từ URL trong database
+    if (fetched >= targetCount) {
+      nextUrl = null;
+      await saveJobProgress("completed");
+
+      setUrlPreview([]);
+      setUrlNextUrl(null);
+      setUrlDone(true);
+      setFeedbackMsg("Đã hoàn tất nhập " + fetched + " chương.");
+      setAddMode("none");
+      await loadAll();
+      return;
+    }
+
     if (batch.length === 0 && nextUrl) {
       const res = await fetch(
         "/api/stories/" + storyId + "/chapters/import-url",
@@ -422,7 +433,6 @@ async function handleImportUrlChapters() {
       imported += Number(saveData.insertedCount || 0);
       skipped += Number(saveData.skippedCount || 0);
 
-      // Chỉ chuyển URL sau khi đợt hiện tại đã lưu thành công
       nextUrl = followingUrl;
 
       setUrlProgress({ fetched, imported, skipped });
@@ -430,16 +440,19 @@ async function handleImportUrlChapters() {
       await saveJobProgress("running");
 
       setFeedbackMsg(
-        "Đã xử lý " + fetched +
-        " chương — thêm mới: " + imported +
-        ", bỏ qua: " + skipped + "."
+        "Đã xử lý " +
+          fetched +
+          " chương — thêm mới: " +
+          imported +
+          ", bỏ qua: " +
+          skipped +
+          "."
       );
 
       if (done || !nextUrl || fetched >= targetCount) {
         break;
       }
 
-      // Giữ URL hiện tại trong database cho đến khi đợt mới được lưu
       const currentFetchUrl = nextUrl;
 
       const res = await fetch(
@@ -468,7 +481,6 @@ async function handleImportUrlChapters() {
       setUrlNextUrl(followingUrl);
       setUrlDone(done);
 
-      // Nếu website hết chương, đánh dấu hoàn tất
       if (batch.length === 0) {
         nextUrl = followingUrl;
         break;
@@ -489,17 +501,24 @@ async function handleImportUrlChapters() {
     if (finalStatus === "paused" && nextUrl) {
       setUrlInput(nextUrl);
       setFeedbackMsg(
-        "Đã xử lý " + fetched +
-        " chương, thêm mới " + imported +
-        ", bỏ qua " + skipped +
-        ". Đã lưu tiến độ, bạn có thể tiếp tục sau."
+        "Đã xử lý " +
+          fetched +
+          " chương, thêm mới " +
+          imported +
+          ", bỏ qua " +
+          skipped +
+          ". Đã lưu tiến độ, bạn có thể tiếp tục sau."
       );
     } else {
       setUrlInput("");
       setFeedbackMsg(
-        "Hoàn tất! Đã xử lý " + fetched +
-        " chương, thêm mới " + imported +
-        ", bỏ qua " + skipped + "."
+        "Hoàn tất! Đã xử lý " +
+          fetched +
+          " chương, thêm mới " +
+          imported +
+          ", bỏ qua " +
+          skipped +
+          "."
       );
     }
 
@@ -513,15 +532,18 @@ async function handleImportUrlChapters() {
 
     try {
       await saveJobProgress("error", message);
-    } catch {
-      // Không ghi đè lỗi ban đầu
-    }
+    } catch {}
 
     setFeedbackMsg(
-      "Đã dừng nhập. " + message +
-      " Đã xử lý " + fetched +
-      " chương; thêm mới " + imported +
-      ", bỏ qua " + skipped + "."
+      "Đã dừng nhập. " +
+        message +
+        " Đã xử lý " +
+        fetched +
+        " chương; thêm mới " +
+        imported +
+        ", bỏ qua " +
+        skipped +
+        "."
     );
 
     await loadAll();
@@ -882,12 +904,12 @@ async function translateOneChapter(ch: ChapterRow): Promise<boolean> {
 
       <div>
         <label className="block text-xs font-medium mb-1">
-          Số chương muốn lấy (tối đa 50)
+          Số chương muốn lấy
         </label>
         <input
           type="number"
           min={1}
-          max={50}
+          max={2000}
           required
           value={urlCount}
           onChange={(e) => setUrlCount(Number(e.target.value))}
@@ -916,6 +938,33 @@ async function translateOneChapter(ch: ChapterRow): Promise<boolean> {
       </div>
     </form>
 
+    {urlImportJob && urlImportJob.status !== "completed" && (
+  <div className="border border-blue-200 bg-blue-50 rounded-lg p-4 space-y-3">
+    <p className="text-sm font-semibold text-blue-900">
+      Có tác vụ nhập chương chưa hoàn tất
+    </p>
+
+    <p className="text-xs text-blue-800">
+      Đã xử lý {urlImportJob.fetched_count}/{urlImportJob.target_count} chương.
+      Thêm mới: {urlImportJob.imported_count}, bỏ qua: {urlImportJob.skipped_count}.
+    </p>
+
+    {urlImportJob.error_message && (
+      <p className="text-xs text-red-600">
+        Lỗi lần trước: {urlImportJob.error_message}
+      </p>
+    )}
+
+    <button
+      type="button"
+      onClick={handleImportUrlChapters}
+      disabled={urlImporting || urlJobLoading}
+      className="px-4 py-2 rounded-lg bg-blue-600 text-white text-sm font-medium disabled:opacity-50"
+    >
+      {urlImporting ? "Đang tiếp tục..." : "Tiếp tục nhập chương"}
+    </button>
+  </div>
+)}
     {urlPreview.length > 0 && (
       <div className="border-t border-stone-200 pt-3 space-y-3">
         <p className="text-xs font-semibold text-stone-800">
