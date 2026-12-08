@@ -22,7 +22,15 @@ const [addressTermsLoaded, setAddressTermsLoaded] = useState(false);
   const [batchStatus, setBatchStatus] = useState<string>("");
   const [isBatchRunning, setIsBatchRunning] = useState(false);
 const [translatingChapterId, setTranslatingChapterId] = useState<string | null>(null);
-  const [addMode, setAddMode] = useState<"none" | "single" | "batch">("none");
+  const [addMode, setAddMode] = useState<"none" | "single" | "batch" | "url">("none");
+
+const [urlInput, setUrlInput] = useState("");
+const [urlCount, setUrlCount] = useState(10);
+const [urlLoading, setUrlLoading] = useState(false);
+const [urlImporting, setUrlImporting] = useState(false);
+const [urlPreview, setUrlPreview] = useState<
+  { number: number; title_source: string; source_text: string }[]
+>([]);
   const [chNum, setChNum] = useState(1);
   const [chTitleSrc, setChTitleSrc] = useState("");
   const [chSourceText, setChSourceText] = useState("");
@@ -135,6 +143,99 @@ async function handleTabChange(tabId: "chapters" | "glossary" | "address" | "exp
     setFeedbackMsg("Đã nhập thành công " + data.insertedCount + " chương!");
     loadAll();
   }
+
+async function handleFetchFromUrl(e: React.FormEvent) {
+  e.preventDefault();
+  setUrlLoading(true);
+  setUrlPreview([]);
+  setFeedbackMsg("");
+
+  try {
+    const res = await fetch(
+      "/api/stories/" + storyId + "/chapters/import-url",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url: urlInput,
+          count: Number(urlCount),
+        }),
+      }
+    );
+
+    const data = await res.json();
+
+    if (!res.ok) {
+      throw new Error(data.error || "Không lấy được chương.");
+    }
+
+    setUrlPreview(data.chapters || []);
+    setFeedbackMsg(
+      "Đã lấy được " + (data.chapters?.length || 0) + " chương. Hãy kiểm tra trước khi nhập."
+    );
+  } catch (error) {
+    setFeedbackMsg(
+      error instanceof Error ? error.message : "Có lỗi khi lấy chương."
+    );
+  } finally {
+    setUrlLoading(false);
+  }
+}
+
+async function handleImportUrlChapters() {
+  if (urlPreview.length === 0 || urlImporting) return;
+
+  const existingNumbers = new Set(chapters.map((ch) => ch.number));
+  const newChapters = urlPreview.filter(
+    (ch) => !existingNumbers.has(ch.number)
+  );
+
+  if (newChapters.length === 0) {
+    setFeedbackMsg("Tất cả chương lấy được đều đã tồn tại. Không có chương mới để nhập.");
+    return;
+  }
+
+  setUrlImporting(true);
+  setFeedbackMsg("");
+
+  try {
+    const rawText = newChapters
+      .map((ch) => ch.title_source + "\n" + ch.source_text)
+      .join("\n\n");
+
+    const res = await fetch("/api/stories/" + storyId + "/chapters", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        mode: "batch",
+        raw_text: rawText,
+        start_number: newChapters[0].number,
+      }),
+    });
+
+    const data = await res.json();
+
+    if (!res.ok) {
+      throw new Error(data.error || "Không nhập được chương.");
+    }
+
+    setFeedbackMsg(
+      "Đã nhập " + data.insertedCount + " chương mới. Đã bỏ qua " +
+      (urlPreview.length - newChapters.length) + " chương đã tồn tại."
+    );
+    setUrlPreview([]);
+    setUrlInput("");
+    setAddMode("none");
+    await loadAll();
+  } catch (error) {
+    setFeedbackMsg(
+      error instanceof Error ? error.message : "Có lỗi khi nhập chương."
+    );
+  } finally {
+    setUrlImporting(false);
+  }
+}
+
 
   function handleTxtFileSelect(e: React.ChangeEvent<HTMLInputElement>, target: "single" | "batch") {
     const file = e.target.files?.[0];
@@ -392,6 +493,17 @@ async function translateOneChapter(ch: ChapterRow): Promise<boolean> {
             <div className="flex items-center gap-2">
               <button onClick={() => setAddMode(addMode === "single" ? "none" : "single")} className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-stone-900 text-white text-xs font-medium"><Plus className="w-3.5 h-3.5" />Thêm 1 chương</button>
               <button onClick={() => setAddMode(addMode === "batch" ? "none" : "batch")} className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white border border-stone-300 text-stone-800 text-xs font-medium hover:bg-stone-50"><Upload className="w-3.5 h-3.5" />Thêm hàng loạt (.txt)</button>
+            <button
+  onClick={() => {
+    setAddMode(addMode === "url" ? "none" : "url");
+    setUrlPreview([]);
+    setFeedbackMsg("");
+  }}
+  className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-xs font-medium hover:bg-amber-100"
+>
+  <Download className="w-3.5 h-3.5" />
+  Nhập từ URL
+</button>
             </div>
             {selectedIds.length > 0 && (
               <button onClick={handleBatchTranslateSelected} disabled={isBatchRunning} className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-amber-700 hover:bg-amber-800 disabled:opacity-50 text-white text-xs font-medium"><Play className="w-3.5 h-3.5" />Dịch các chương đã chọn ({selectedIds.length})</button>
@@ -443,6 +555,120 @@ async function translateOneChapter(ch: ChapterRow): Promise<boolean> {
               </div>
             </form>
           )}
+
+{addMode === "url" && (
+  <div className="bg-white p-4 rounded-xl border border-stone-200 space-y-3">
+    <div>
+      <h3 className="text-sm font-semibold text-stone-900">
+        Nhập chương từ website
+      </h3>
+      <p className="text-xs text-stone-500 mt-1">
+        Dán link một chương công khai. Hệ thống sẽ lần theo liên kết chương tiếp theo.
+      </p>
+    </div>
+
+    <form onSubmit={handleFetchFromUrl} className="space-y-3">
+      <div>
+        <label className="block text-xs font-medium mb-1">
+          Link chương đầu tiên
+        </label>
+        <input
+          type="url"
+          required
+          value={urlInput}
+          onChange={(e) => setUrlInput(e.target.value)}
+          placeholder="https://metruyenchu.com.vn/..."
+          className="w-full px-3 py-2 rounded-lg border border-stone-300 text-sm"
+        />
+      </div>
+
+      <div>
+        <label className="block text-xs font-medium mb-1">
+          Số chương muốn lấy (tối đa 50)
+        </label>
+        <input
+          type="number"
+          min={1}
+          max={50}
+          required
+          value={urlCount}
+          onChange={(e) => setUrlCount(Number(e.target.value))}
+          className="w-28 px-3 py-2 rounded-lg border border-stone-300 text-sm"
+        />
+      </div>
+
+      <div className="flex justify-end gap-2">
+        <button
+          type="button"
+          onClick={() => {
+            setAddMode("none");
+            setUrlPreview([]);
+          }}
+          className="px-3 py-1.5 text-xs text-stone-600"
+        >
+          Đóng
+        </button>
+        <button
+          type="submit"
+          disabled={urlLoading}
+          className="px-4 py-1.5 rounded-lg bg-amber-700 text-white text-xs font-medium disabled:opacity-50"
+        >
+          {urlLoading ? "Đang lấy chương..." : "Lấy chương xem trước"}
+        </button>
+      </div>
+    </form>
+
+    {urlPreview.length > 0 && (
+      <div className="border-t border-stone-200 pt-3 space-y-3">
+        <p className="text-xs font-semibold text-stone-800">
+          Đã tìm thấy {urlPreview.length} chương
+        </p>
+
+        <div className="max-h-72 overflow-y-auto space-y-2">
+          {urlPreview.map((ch) => {
+            const exists = chapters.some((item) => item.number === ch.number);
+
+            return (
+              <div
+                key={ch.number}
+                className="p-3 rounded-lg border border-stone-200 bg-stone-50"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-xs font-semibold text-stone-900">
+                    Chương {ch.number}: {ch.title_source}
+                  </p>
+                  <span className={
+                    exists
+                      ? "text-[10px] text-stone-500 bg-stone-200 px-2 py-1 rounded"
+                      : "text-[10px] text-emerald-700 bg-emerald-50 px-2 py-1 rounded"
+                  }>
+                    {exists ? "Đã tồn tại" : "Chương mới"}
+                  </span>
+                </div>
+                <p className="text-xs text-stone-500 mt-2 whitespace-pre-line line-clamp-3">
+                  {ch.source_text.slice(0, 350)}
+                </p>
+              </div>
+            );
+          })}
+        </div>
+
+        <div className="flex justify-end">
+          <button
+            type="button"
+            onClick={handleImportUrlChapters}
+            disabled={urlImporting || urlPreview.every((ch) =>
+              chapters.some((item) => item.number === ch.number)
+            )}
+            className="px-4 py-2 rounded-lg bg-stone-900 text-white text-xs font-medium disabled:opacity-50"
+          >
+            {urlImporting ? "Đang nhập..." : "Nhập các chương mới"}
+          </button>
+        </div>
+      </div>
+    )}
+  </div>
+)}
 
           <div className="bg-white rounded-xl border border-stone-200 overflow-hidden">
             {chapters.length === 0 ? <div className="p-8 text-center text-xs text-stone-400">Chưa có chương nào.</div> : (
