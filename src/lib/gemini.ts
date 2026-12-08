@@ -47,88 +47,98 @@ function isRetryableError(err: unknown): boolean {
 }
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+
 export async function* streamTranslateChunk(
   params: BuildPromptParams,
   maxRetries = 3
 ): AsyncGenerator<string, void, unknown> {
   const ai = getGeminiClient();
-  const model = getGeminiModelName();
+  const primaryModel = getGeminiModelName();
+
+  // Model chính và model dự phòng
+  const models = [
+    ...new Set([
+      primaryModel,
+      "gemini-3.1-flash-lite",
+    ]),
+  ];
+
   const userContent = buildUserPrompt(params);
+  const errors: string[] = [];
 
-  let attempt = 0;
+  for (const model of models) {
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+      try {
+        const responseStream = await ai.models.generateContentStream({
+          model,
+          contents: userContent,
+          config: {
+            systemInstruction: params.systemPrompt,
+            safetySettings: PERMISSIVE_SAFETY_SETTINGS,
+            temperature: 0.7,
+          },
+        });
 
-  while (attempt < maxRetries) {
-    attempt++;
+        let attemptOutput = "";
 
-    try {
-      const responseStream = await ai.models.generateContentStream({
-        model,
-        contents: userContent,
-        config: {
-          systemInstruction: params.systemPrompt,
-          safetySettings: PERMISSIVE_SAFETY_SETTINGS,
-          temperature: 0.7,
-        },
-      });
+        for await (const chunk of responseStream) {
+          const finishReason = chunk.candidates?.[0]?.finishReason;
 
-      // Giữ nội dung tạm thời, chỉ xuất ra khi lần gọi thành công
-      let attemptOutput = "";
+          if (
+            finishReason === "SAFETY" ||
+            finishReason === "PROHIBITED_CONTENT"
+          ) {
+            throw new Error(
+              "Nội dung bị bộ lọc an toàn của Gemini chặn (" +
+                finishReason +
+                ")."
+            );
+          }
 
-      for await (const chunk of responseStream) {
-        const finishReason = chunk.candidates?.[0]?.finishReason;
+          if (chunk.text) {
+            attemptOutput += chunk.text;
+          }
+        }
+
+        if (!attemptOutput.trim()) {
+          throw new Error("Gemini trả về phản hồi rỗng.");
+        }
+
+        yield attemptOutput;
+        return;
+      } catch (error) {
+        const msg =
+          error instanceof Error
+            ? error.message
+            : "Lỗi không xác định từ Gemini API";
 
         if (
-          finishReason === "SAFETY" ||
-          finishReason === "PROHIBITED_CONTENT"
+          msg.includes("bộ lọc an toàn") ||
+          msg.includes("SAFETY") ||
+          msg.includes("PROHIBITED_CONTENT")
         ) {
+          throw error;
+        }
+
+        if (!isRetryableError(error)) {
           throw new Error(
-            "Nội dung bị bộ lọc an toàn của Gemini chặn (" +
-              finishReason +
-              ")."
+            "Model " + model + " gặp lỗi không thể thử lại: " + msg
           );
         }
 
-        if (chunk.text) {
-          attemptOutput += chunk.text;
+        errors.push(model + " (lần " + attempt + "): " + msg);
+
+        if (attempt < maxRetries) {
+          const waitTime = 3000 * Math.pow(2, attempt - 1);
+          await sleep(waitTime);
         }
       }
-
-      if (!attemptOutput.trim()) {
-        throw new Error("Gemini trả về phản hồi rỗng.");
-      }
-
-      yield attemptOutput;
-      return;
-    } catch (error) {
-      const msg =
-        error instanceof Error
-          ? error.message
-          : "Lỗi không xác định từ Gemini API";
-
-      if (
-        msg.includes("bộ lọc an toàn") ||
-        msg.includes("SAFETY") ||
-        msg.includes("PROHIBITED_CONTENT")
-      ) {
-        throw error;
-      }
-
-      if (attempt < maxRetries && isRetryableError(error)) {
-        const waitTime = 2000 * Math.pow(2, attempt - 1);
-
-        await sleep(waitTime);
-        continue;
-      }
-
-      throw new Error(
-        "Lỗi dịch từ Gemini (lần thử " +
-          attempt +
-          "/" +
-          maxRetries +
-          "): " +
-          msg
-      );
     }
   }
+
+  throw new Error(
+    "Tất cả model Gemini đều không thể dịch sau khi thử lại. " +
+      errors.join(" | ")
+  );
 }
 
