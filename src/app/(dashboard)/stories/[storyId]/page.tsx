@@ -1,7 +1,19 @@
 "use client";
 import { use, useEffect, useState } from "react";
 import Link from "next/link";
-import { ArrowLeft, BookOpen, Download, Play, Plus, Trash2, Upload } from "lucide-react";
+import {
+  ArrowLeft,
+  BookOpen,
+  Download,
+  Play,
+  Plus,
+  Trash2,
+  Upload,
+  Copy,
+  ExternalLink,
+  ShieldCheck,
+  CheckCircle2,
+} from "lucide-react";
 import { GLOSSARY_TYPES } from "@/lib/validators";
 
 interface ChapterRow { id: string; number: number; title_source: string; title_vi: string; status: "pending" | "translating" | "done" | "error"; }
@@ -31,6 +43,31 @@ const [urlImporting, setUrlImporting] = useState(false);
 const [urlPreview, setUrlPreview] = useState<
   { number: number; title_source: string; source_text: string }[]
 >([]);
+
+// Quản lý quá trình nhập nhiều chương từ URL
+const [urlNextUrl, setUrlNextUrl] = useState<string | null>(null);
+const [urlDone, setUrlDone] = useState(false);
+const [urlProgress, setUrlProgress] = useState({
+  fetched: 0,
+  imported: 0,
+  skipped: 0,
+});
+const [urlImportError, setUrlImportError] = useState("");
+
+type ImportJob = {
+  id: string;
+  start_url: string;
+  next_url: string | null;
+  target_count: number;
+  fetched_count: number;
+  imported_count: number;
+  skipped_count: number;
+  status: "pending" | "running" | "paused" | "completed" | "error";
+  error_message: string | null;
+};
+
+const [urlImportJob, setUrlImportJob] = useState<ImportJob | null>(null);
+const [urlJobLoading, setUrlJobLoading] = useState(false);
   const [chNum, setChNum] = useState(1);
   const [chTitleSrc, setChTitleSrc] = useState("");
   const [chSourceText, setChSourceText] = useState("");
@@ -73,9 +110,10 @@ const [urlPreview, setUrlPreview] = useState<
 
   useEffect(() => {
   async function loadInitialData() {
-    const [sRes, cRes] = await Promise.all([
+    const [sRes, cRes, jobRes] = await Promise.all([
       fetch("/api/stories/" + storyId),
       fetch("/api/stories/" + storyId + "/chapters"),
+      fetch("/api/stories/" + storyId + "/chapters/import-jobs"),
     ]);
 
     if (sRes.ok) setStory((await sRes.json()).story);
@@ -90,6 +128,26 @@ const [urlPreview, setUrlPreview] = useState<
 
       setChNum(nextNum);
       setBatchStartNum(nextNum);
+    }
+        if (jobRes.ok) {
+      const jobData = await jobRes.json();
+
+      if (jobData.job) {
+        setUrlImportJob(jobData.job);
+        setUrlProgress({
+          fetched: jobData.job.fetched_count,
+          imported: jobData.job.imported_count,
+          skipped: jobData.job.skipped_count,
+        });
+
+        if (jobData.job.next_url) {
+          setUrlInput(jobData.job.next_url);
+        }
+
+        if (jobData.job.status === "completed") {
+          setUrlDone(true);
+        }
+      }
     }
   }
 
@@ -144,21 +202,37 @@ async function handleTabChange(tabId: "chapters" | "glossary" | "address" | "exp
     loadAll();
   }
 
+
 async function handleFetchFromUrl(e: React.FormEvent) {
   e.preventDefault();
+
   setUrlLoading(true);
   setUrlPreview([]);
+  setUrlNextUrl(null);
+  setUrlDone(false);
+  setUrlProgress({
+    fetched: 0,
+    imported: 0,
+    skipped: 0,
+  });
+  setUrlImportError("");
   setFeedbackMsg("");
 
   try {
+    const requestedCount = Number(urlCount);
+
+    if (!Number.isInteger(requestedCount) || requestedCount < 1) {
+      throw new Error("Số chương cần lấy phải lớn hơn 0.");
+    }
+
     const res = await fetch(
       "/api/stories/" + storyId + "/chapters/import-url",
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          url: urlInput,
-          count: Number(urlCount),
+          url: urlInput.trim(),
+          count: Math.min(requestedCount, 10),
         }),
       }
     );
@@ -169,11 +243,28 @@ async function handleFetchFromUrl(e: React.FormEvent) {
       throw new Error(data.error || "Không lấy được chương.");
     }
 
-    setUrlPreview(data.chapters || []);
+    const fetchedChapters = data.chapters || [];
+
+    setUrlPreview(fetchedChapters);
+    setUrlNextUrl(data.nextUrl || null);
+    setUrlDone(data.done === true);
+
+    setUrlProgress({
+      fetched: fetchedChapters.length,
+      imported: 0,
+      skipped: 0,
+    });
+
     setFeedbackMsg(
-      "Đã lấy được " + (data.chapters?.length || 0) + " chương. Hãy kiểm tra trước khi nhập."
+      "Đã lấy xem trước " +
+        fetchedChapters.length +
+        " chương. Hãy kiểm tra trước khi nhập."
     );
   } catch (error) {
+    setUrlImportError(
+      error instanceof Error ? error.message : "Có lỗi khi lấy chương."
+    );
+
     setFeedbackMsg(
       error instanceof Error ? error.message : "Có lỗi khi lấy chương."
     );
@@ -182,59 +273,266 @@ async function handleFetchFromUrl(e: React.FormEvent) {
   }
 }
 
+
 async function handleImportUrlChapters() {
-  if (urlPreview.length === 0 || urlImporting) return;
+  if (urlImporting) return;
 
-  const existingNumbers = new Set(chapters.map((ch) => ch.number));
-  const newChapters = urlPreview.filter(
-    (ch) => !existingNumbers.has(ch.number)
-  );
+  const existingJob =
+    urlImportJob && urlImportJob.status !== "completed"
+      ? urlImportJob
+      : null;
 
-  if (newChapters.length === 0) {
-    setFeedbackMsg("Tất cả chương lấy được đều đã tồn tại. Không có chương mới để nhập.");
-    return;
-  }
+  if (urlPreview.length === 0 && !existingJob?.next_url) return;
 
   setUrlImporting(true);
+  setUrlImportError("");
   setFeedbackMsg("");
 
-  try {
-    const rawText = newChapters
-      .map((ch) => ch.title_source + "\n" + ch.source_text)
-      .join("\n\n");
+  let jobId: string | null = existingJob?.id || null;
 
-    const res = await fetch("/api/stories/" + storyId + "/chapters", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        mode: "batch",
-        raw_text: rawText,
-        start_number: newChapters[0].number,
-      }),
-    });
+  let fetched = existingJob?.fetched_count || 0;
+  let imported = existingJob?.imported_count || 0;
+  let skipped = existingJob?.skipped_count || 0;
+
+  const targetCount = existingJob?.target_count || Number(urlCount);
+
+  let batch = urlPreview;
+  let nextUrl = existingJob?.next_url || urlNextUrl;
+  let followingUrl: string | null = urlPreview.length > 0 ? urlNextUrl : null;
+  let done = false;
+
+  async function saveJobProgress(
+    status: "running" | "paused" | "completed" | "error",
+    errorMessage: string | null = null
+  ) {
+    if (!jobId) return;
+
+    const res = await fetch(
+      "/api/stories/" + storyId + "/chapters/import-jobs",
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          id: jobId,
+          next_url: nextUrl,
+          fetched_count: fetched,
+          imported_count: imported,
+          skipped_count: skipped,
+          status,
+          error_message: errorMessage,
+        }),
+      }
+    );
 
     const data = await res.json();
 
     if (!res.ok) {
-      throw new Error(data.error || "Không nhập được chương.");
+      throw new Error(data.error || "Không lưu được tiến độ nhập.");
     }
 
-    setFeedbackMsg(
-      "Đã nhập " + data.insertedCount + " chương mới. Đã bỏ qua " +
-      (urlPreview.length - newChapters.length) + " chương đã tồn tại."
-    );
+    setUrlImportJob(data.job);
+  }
+
+  try {
+    // Nếu chưa có tác vụ cũ thì tạo tác vụ mới
+    if (!jobId) {
+      const startUrl = urlInput.trim();
+
+      if (!startUrl) {
+        throw new Error("Bạn chưa nhập link chương.");
+      }
+
+      const createRes = await fetch(
+        "/api/stories/" + storyId + "/chapters/import-jobs",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            start_url: startUrl,
+            next_url: startUrl,
+            target_count: targetCount,
+          }),
+        }
+      );
+
+      const createData = await createRes.json();
+
+      if (!createRes.ok) {
+        throw new Error(createData.error || "Không tạo được tác vụ nhập.");
+      }
+
+      jobId = createData.job.id;
+      setUrlImportJob(createData.job);
+      nextUrl = startUrl;
+      followingUrl = urlNextUrl;
+    }
+
+    await saveJobProgress("running");
+
+    // Nếu khôi phục tác vụ mà chưa có chương xem trước,
+    // lấy lại đợt chương chưa được lưu từ URL trong database
+    if (batch.length === 0 && nextUrl) {
+      const res = await fetch(
+        "/api/stories/" + storyId + "/chapters/import-url",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            url: nextUrl,
+            count: Math.min(10, targetCount - fetched),
+          }),
+        }
+      );
+
+      const data = await res.json();
+
+      if (!res.ok) {
+        throw new Error(data.error || "Không lấy lại được đợt chương đang dở.");
+      }
+
+      batch = data.chapters || [];
+      followingUrl = data.nextUrl || null;
+      done = data.done === true;
+
+      setUrlPreview(batch);
+      setUrlNextUrl(followingUrl);
+      setUrlDone(done);
+    }
+
+    while (batch.length > 0) {
+      const saveRes = await fetch(
+        "/api/stories/" + storyId + "/chapters",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            mode: "import_structured",
+            chapters: batch,
+          }),
+        }
+      );
+
+      const saveData = await saveRes.json();
+
+      if (!saveRes.ok) {
+        throw new Error(saveData.error || "Không lưu được chương.");
+      }
+
+      fetched += batch.length;
+      imported += Number(saveData.insertedCount || 0);
+      skipped += Number(saveData.skippedCount || 0);
+
+      // Chỉ chuyển URL sau khi đợt hiện tại đã lưu thành công
+      nextUrl = followingUrl;
+
+      setUrlProgress({ fetched, imported, skipped });
+
+      await saveJobProgress("running");
+
+      setFeedbackMsg(
+        "Đã xử lý " + fetched +
+        " chương — thêm mới: " + imported +
+        ", bỏ qua: " + skipped + "."
+      );
+
+      if (done || !nextUrl || fetched >= targetCount) {
+        break;
+      }
+
+      // Giữ URL hiện tại trong database cho đến khi đợt mới được lưu
+      const currentFetchUrl = nextUrl;
+
+      const res = await fetch(
+        "/api/stories/" + storyId + "/chapters/import-url",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            url: currentFetchUrl,
+            count: Math.min(10, targetCount - fetched),
+          }),
+        }
+      );
+
+      const data = await res.json();
+
+      if (!res.ok) {
+        throw new Error(data.error || "Không lấy được đợt chương tiếp theo.");
+      }
+
+      batch = data.chapters || [];
+      followingUrl = data.nextUrl || null;
+      done = data.done === true;
+
+      setUrlPreview(batch);
+      setUrlNextUrl(followingUrl);
+      setUrlDone(done);
+
+      // Nếu website hết chương, đánh dấu hoàn tất
+      if (batch.length === 0) {
+        nextUrl = followingUrl;
+        break;
+      }
+    }
+
+    const finalStatus =
+      done || !nextUrl || fetched >= targetCount
+        ? "completed"
+        : "paused";
+
+    await saveJobProgress(finalStatus);
+
     setUrlPreview([]);
-    setUrlInput("");
+    setUrlNextUrl(nextUrl);
+    setUrlDone(finalStatus === "completed");
+
+    if (finalStatus === "paused" && nextUrl) {
+      setUrlInput(nextUrl);
+      setFeedbackMsg(
+        "Đã xử lý " + fetched +
+        " chương, thêm mới " + imported +
+        ", bỏ qua " + skipped +
+        ". Đã lưu tiến độ, bạn có thể tiếp tục sau."
+      );
+    } else {
+      setUrlInput("");
+      setFeedbackMsg(
+        "Hoàn tất! Đã xử lý " + fetched +
+        " chương, thêm mới " + imported +
+        ", bỏ qua " + skipped + "."
+      );
+    }
+
     setAddMode("none");
     await loadAll();
   } catch (error) {
+    const message =
+      error instanceof Error ? error.message : "Có lỗi khi nhập chương.";
+
+    setUrlImportError(message);
+
+    try {
+      await saveJobProgress("error", message);
+    } catch {
+      // Không ghi đè lỗi ban đầu
+    }
+
     setFeedbackMsg(
-      error instanceof Error ? error.message : "Có lỗi khi nhập chương."
+      "Đã dừng nhập. " + message +
+      " Đã xử lý " + fetched +
+      " chương; thêm mới " + imported +
+      ", bỏ qua " + skipped + "."
     );
+
+    await loadAll();
   } finally {
     setUrlImporting(false);
   }
 }
+
+
+
+
 
 
   function handleTxtFileSelect(e: React.ChangeEvent<HTMLInputElement>, target: "single" | "batch") {
